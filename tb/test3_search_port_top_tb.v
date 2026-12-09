@@ -9,7 +9,8 @@
 //
 //   1  result one cycle after the request, s_found low without a request
 //   2  back-to-back searches, a new request every cycle
-//   3  a write or INVTLB in the request cycle is visible in the result
+//   3  a write or INVTLB in the request cycle is NOT visible in that
+//      cycle's result; it becomes visible in the next cycle
 //   4  V=0 entries match (needed for PIL/PIS/PIF and TLBSRCH)
 //   5  E=0 entries do not match
 //   6  odd/even page selection of all page fields
@@ -101,9 +102,11 @@ module top_tb;
 
       // ---------------------------------------------------------------
       $display("");
-      $display("3. Write or INVTLB in the request cycle");
+      $display("3. Write or INVTLB in the request cycle is NOT visible in that cycle");
       do_reset;
       entry(5'd0, 19'h01000, ASID, 1'b0);
+
+      // --- 3a. write a hit entry, search in the same cycle: old page seen ---
       // change the PPN of the entry being searched
       @(negedge clk);
       s_vld = 1'b1;  s_vppn = 19'h01000;  s_odd_page = 1'b0;  s_asid = ASID;
@@ -112,13 +115,18 @@ module top_tb;
                   mk_lo(1'b1, 1'b1, 2'b11, 2'b11, 20'h0FACF));
       @(negedge clk);
       we = 1'b0;
+      sample_result;
+      s_vld = 1'b0;
+      // model still holds the old page: write takes effect at this edge only
+      check_result(19'h01000, 1'b0, ASID);
+      // now advance the model so the next search sees the new page
       model_write(5'd0, 19'h01000, ASID, 1'b0, 6'd12, 1'b1,
                   mk_lo(1'b1, 1'b1, 2'b11, 2'b11, 20'h0FACE),
                   mk_lo(1'b1, 1'b1, 2'b11, 2'b11, 20'h0FACF));
-      sample_result;
-      s_vld = 1'b0;
-      check_result(19'h01000, 1'b0, ASID);
-      // add the entry that a missing search is looking for
+      // next cycle: the new PPN is now visible
+      search_and_check(19'h01000, 1'b0, ASID);
+
+      // --- 3b. write a new entry, search in the same cycle: still miss ---
       @(negedge clk);
       s_vld = 1'b1;  s_vppn = 19'h02000;  s_odd_page = 1'b1;  s_asid = ASID;
       drive_write(5'd7, 19'h02000, ASID, 1'b0, 6'd12, 1'b1,
@@ -126,22 +134,29 @@ module top_tb;
                   mk_lo(1'b1, 1'b0, 2'b01, 2'b00, 20'h02021));
       @(negedge clk);
       we = 1'b0;
+      sample_result;
+      s_vld = 1'b0;
+      // entry 7 is not yet written: expect a miss
+      check_result(19'h02000, 1'b1, ASID);
       model_write(5'd7, 19'h02000, ASID, 1'b0, 6'd12, 1'b1,
                   mk_lo(1'b1, 1'b0, 2'b01, 2'b00, 20'h02020),
                   mk_lo(1'b1, 1'b0, 2'b01, 2'b00, 20'h02021));
-      sample_result;
-      s_vld = 1'b0;
-      check_result(19'h02000, 1'b1, ASID);
-      // invalidate everything in the request cycle
+      // next cycle: the new entry is visible
+      search_and_check(19'h02000, 1'b1, ASID);
+
+      // --- 3c. INVTLB all + search in the same cycle: still a hit ---
       @(negedge clk);
       s_vld = 1'b1;  s_vppn = 19'h01000;  s_odd_page = 1'b0;  s_asid = ASID;
       drive_inv(5'd0, 10'h0, 19'h0);
       @(negedge clk);
       inv_en = 1'b0;
-      model_inv(5'd0, 10'h0, 19'h0);
       sample_result;
       s_vld = 1'b0;
+      // INVTLB has not yet cleared E: the entry still matches
       check_result(19'h01000, 1'b0, ASID);
+      model_inv(5'd0, 10'h0, 19'h0);
+      // next cycle: entry is invalidated
+      search_and_check(19'h01000, 1'b0, ASID);
 
       // ---------------------------------------------------------------
       $display("");

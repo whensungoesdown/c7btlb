@@ -1,4 +1,7 @@
 ${PROJECT_ROOT}/simulation/altera_mf.v
 
 
+${PROJECT_ROOT}/../models/swrvr_clib.v
+${PROJECT_ROOT}/../models/swrvr_dlib.v
+
 ${PROJECT_ROOT}/rtl/c7btlb.v

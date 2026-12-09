@@ -86,10 +86,14 @@ module c7btlb
    reg [19:0] tlb_ppn1     [31:0];
 
 
-   reg s_vld_g;
-   reg [18:0] s_vppn_g;
-   reg s_odd_page_g;
-   reg [9:0] s_asid_g;
+   // REMOVED: Registered TLB search inputs (s_vppn_g, s_asid_g, s_odd_page_g, s_vld_g)
+   // These were causing the critical path from TLB to LSU LS3 stage
+   // Now using combinational inputs directly for better timing distribution
+
+   //reg s_vld_g;
+   //reg [18:0] s_vppn_g;
+   //reg s_odd_page_g;
+   //reg [9:0] s_asid_g;
 
 
    integer j, k;
@@ -145,10 +149,10 @@ module c7btlb
             //tlb_v1[j] <= 1'b0;
 	    tlb_e[j] <= 1'b0;
          end
-         s_vld_g <= 1'b0;
+         //s_vld_g <= 1'b0;
       end else begin
          // Update s_vld_g on every clock edge (from input s_vld)
-         s_vld_g <= s_vld;
+         //s_vld_g <= s_vld;
 
          // Invalidation (highest priority among write-like operations)
          // Supported operations (inv_op encoding):
@@ -226,13 +230,13 @@ module c7btlb
       end
    end
 
-   always @(posedge clk) begin
-      if (s_vld) begin
-         s_vppn_g <= s_vppn;
-         s_odd_page_g <= s_odd_page;
-         s_asid_g <= s_asid;
-      end
-   end
+   //always @(posedge clk) begin
+   //   if (s_vld) begin
+   //      s_vppn_g <= s_vppn;
+   //      s_odd_page_g <= s_odd_page;
+   //      s_asid_g <= s_asid;
+   //   end
+   //end
 	   
    // ---------- Match signal generation (using registered signals) ----------
    wire [31:0] match;   // match[i] = 1 if entry i matches the registered search request
@@ -240,11 +244,10 @@ module c7btlb
    //genvar i;
    generate
       for (i = 0; i < 32; i = i + 1) begin : match_gen
-         //assign match[i] = (s_vppn_g == tlb_vppn[i]) && ((s_asid_g == tlb_asid[i][9:0]) || tlb_g[i]);
-         assign match[i] = (s_vppn_g == tlb_vppn[i]) &&
-                  ((s_asid_g == tlb_asid[i][9:0]) || tlb_g[i]) &&
-                  //(s_odd_page_g ? tlb_v1[i] : tlb_v0[i]);
-		  tlb_e[i];
+         // Changed from s_vppn_g/s_asid_g to s_vppn/s_asid (direct inputs)
+         assign match[i] = (s_vppn == tlb_vppn[i]) &&
+                  ((s_asid == tlb_asid[i][9:0]) || tlb_g[i]) &&
+                  tlb_e[i];
       end
    endgenerate  
   
@@ -258,21 +261,57 @@ module c7btlb
    wire match_found = |match;
 
 
-   // Select page 0 or page 1 based on registered s_odd_page_g
-   wire sel_v   = s_odd_page_g ? tlb_v1[match_index] : tlb_v0[match_index];
-   wire sel_d   = s_odd_page_g ? tlb_d1[match_index] : tlb_d0[match_index];
-   wire [1:0] sel_mat = s_odd_page_g ? tlb_mat1[match_index] : tlb_mat0[match_index];
-   wire [1:0] sel_plv = s_odd_page_g ? tlb_plv1[match_index] : tlb_plv0[match_index];
-   wire [19:0] sel_ppn= s_odd_page_g ? tlb_ppn1[match_index] : tlb_ppn0[match_index];
+   // Select page 0 or page 1 based on s_odd_page (direct input, not registered)
+   wire sel_v   = s_odd_page ? tlb_v1[match_index] : tlb_v0[match_index];
+   wire sel_d   = s_odd_page ? tlb_d1[match_index] : tlb_d0[match_index];
+   wire [1:0] sel_mat = s_odd_page ? tlb_mat1[match_index] : tlb_mat0[match_index];
+   wire [1:0] sel_plv = s_odd_page ? tlb_plv1[match_index] : tlb_plv0[match_index];
+   wire [19:0] sel_ppn= s_odd_page ? tlb_ppn1[match_index] : tlb_ppn0[match_index];
 
-   // Output assignments – use registered s_vld_g to qualify found
-   assign s_found = match_found && s_vld_g;
-   assign s_index = match_index;
-   assign s_pfn   = sel_ppn;
-   assign s_d     = sel_d;
-   assign s_v     = sel_v;
-   assign s_mat   = sel_mat;
-   assign s_plv   = sel_plv;
+   // Output assignments – use s_vld (direct input, not registered)
+   //assign s_found = match_found && s_vld;
+   //assign s_index = match_index;
+   //assign s_pfn   = sel_ppn;
+   //assign s_d     = sel_d;
+   //assign s_v     = sel_v;
+   //assign s_mat   = sel_mat;
+   //assign s_plv   = sel_plv;
+
+   dffrl_ns #(1) s_found_reg (
+      .din (match_found && s_vld),
+      .clk (clk),
+      .rst_l (resetn),
+      .q   (s_found));
+
+   dff_ns #(5) s_index_reg (
+      .din (match_index),
+      .clk (clk),
+      .q   (s_index));
+
+   dff_ns #(20) s_pfn_reg (
+      .din (sel_ppn),
+      .clk (clk),
+      .q   (s_pfn));
+
+   dff_ns #(1) s_d_reg (
+      .din (sel_d),
+      .clk (clk),
+      .q   (s_d));
+
+   dff_ns #(1) s_v_reg (
+      .din (sel_v),
+      .clk (clk),
+      .q   (s_v));
+
+   dff_ns #(2) s_mat_reg (
+      .din (sel_mat),
+      .clk (clk),
+      .q   (s_mat));
+
+   dff_ns #(2) s_plv_reg (
+      .din (sel_plv),
+      .clk (clk),
+      .q   (s_plv));
 
 
    // ---------- Read port ----------

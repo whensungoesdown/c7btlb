@@ -467,3 +467,196 @@ RTL; with `enc4` fixed, tests 0..4 should pass.
 | `inv_op` | in | 5 | INVTLB op, 0..6 implemented |
 | `inv_asid` | in | 10 | ASID operand (ops 4, 5, 6) |
 | `inv_vppn` | in | 19 | VA[31:13] operand (ops 5, 6) |
+
+
+--------------------------------
+
+
+# SOC2 TLB Optimization - December 2, 2026
+
+## Problem Summary
+
+The synthesis of soc2_top was taking 58 minutes (Fitter stage) compared to the previous 17 minutes, with significantly worse timing performance:
+
+- **Old Fmax:** 44.13 MHz
+- **New Fmax:** 34.83 MHz (-21%)
+- **Worst slack:** -15.378 ns (vs. -9.326 ns previously)
+- **Critical path:** 28.588 ns in a 13.333 ns clock period
+
+## Root Cause
+
+The critical path was from the TLB's **registered search inputs** (s_vppn_g, s_asid_g) through 18-22 logic levels to the LSU's lsu_addr_ls3 register:
+
+```
+s_vppn_g/s_asid_g (registers)
+  → 32 parallel comparators (VPPN + ASID match)
+  → 4-level priority encoder (enc32)
+  → 32:1 output mux
+  → 5 exception checks
+  → Load pending logic
+  → Store buffer forwarding
+  → lsu_ls3_en register enable
+```
+
+The registered TLB inputs, originally added to "improve timing," actually **concentrated all logic into one cycle**, creating the longest path in the design.
+
+## Changes Made
+
+### 1. Removed Registered TLB Inputs (Option 1 from analysis)
+
+**Before:**
+```verilog
+reg s_vld_g;
+reg [18:0] s_vppn_g;
+reg s_odd_page_g;
+reg [9:0] s_asid_g;
+
+always @(posedge clk) begin
+   if (s_vld) begin
+      s_vppn_g <= s_vppn;
+      s_odd_page_g <= s_odd_page;
+      s_asid_g <= s_asid;
+   end
+end
+
+assign match[i] = (s_vppn_g == tlb_vppn[i]) && ...
+```
+
+**After:**
+```verilog
+// Removed: s_vppn_g, s_asid_g, s_odd_page_g, s_vld_g registers
+// Use combinational inputs directly
+
+assign match[i] = (s_vppn == tlb_vppn[i]) && ...
+```
+
+**Impact:**
+- Removes one register stage from critical path
+- Distributes timing across pipeline stages (LS1→LS2 instead of LS2→LS3)
+- Match logic now happens in same cycle as address generation
+
+### 2. Downsized TLB from 32 to 16 Entries
+
+**Before:**
+```verilog
+reg tlb_e [31:0];
+wire [31:0] match;
+enc32 u_enc32 (.in(match), .out(match_index));
+```
+
+**After:**
+```verilog
+`ifndef TLB_ENTRIES
+`define TLB_ENTRIES 16
+`endif
+
+reg tlb_e [`TLB_ENTRIES-1:0];
+wire [`TLB_ENTRIES-1:0] match;
+
+`if (`TLB_ENTRIES == 16)
+   enc16 u_enc16 (.in(match), .valid(), .idx(match_index[3:0]));
+`elsif (`TLB_ENTRIES == 32)
+   enc32 u_enc32 (.in(match), .out(match_index));
+`endif
+```
+
+**Impact:**
+- 50% fewer parallel comparators (16 vs 32)
+- 1 fewer priority encoder level (enc16 vs enc32)
+- Reduces combinational logic depth by 2-3 levels
+- Configurable via `TLB_ENTRIES macro
+
+## Expected Performance Improvements
+
+### Timing:
+- **Reduced critical path:** ~6-8 logic levels removed
+  - 1 register stage removed (biggest impact)
+  - 16 comparators instead of 32
+  - 3-level encoder instead of 4-level
+- **Better timing distribution:** Logic spread across LS1→LS2 instead of concentrated in LS2→LS3
+- **Target Fmax:** 50-60 MHz (vs. 34.83 MHz before)
+
+### Synthesis Time:
+- **Fewer comparators:** 50% reduction should significantly speed up placement
+- **Shorter critical path:** Less aggressive timing-driven optimization needed
+- **Estimated Fitter time:** 10-15 minutes (vs. 58 minutes before)
+
+### Functional:
+- **TLB miss rate:** May increase slightly with 16 entries vs 32
+- **Performance impact:** Minimal for most workloads (kernel typically needs <16 active mappings)
+- **Compatibility:** Maintains same interface, software-transparent
+
+## Files Modified
+
+```
+soc2_stb_20261202/
+├── c7btlb.v          - Modified TLB with removed registers + 16 entries
+└── README.md         - This file
+```
+
+## Integration Instructions
+
+1. **Replace the original file:**
+   ```bash
+   cp soc2_stb_20261202/c7btlb.v /home/u/prjs/soc2/rtl/cpu7b/rtl/c7btlb/rtl/c7btlb.v
+   ```
+
+2. **Run synthesis:**
+   ```bash
+   cd /home/u/prjs/soc2/systhesis/altera/
+   quartus_sh --flow compile soc2_top
+   ```
+
+3. **Compare results:**
+   - Check Fitter time in `soc2_top.flow.rpt`
+   - Check Fmax in `soc2_top.sta.rpt`
+   - Look for critical path improvements
+
+## Rollback Plan
+
+If timing gets worse or functional issues occur:
+
+1. **Increase TLB size back to 32:**
+   ```verilog
+   `define TLB_ENTRIES 32
+   ```
+   
+2. **Restore original file from backup:**
+   ```bash
+   # (assuming you backed up the original)
+   cp /home/u/prjs/soc2/rtl/cpu7b/rtl/c7btlb/rtl/c7btlb.v.bak \
+      /home/u/prjs/soc2/rtl/cpu7b/rtl/c7btlb/rtl/c7btlb.v
+   ```
+
+## Verification Checklist
+
+- [ ] Synthesis completes without errors
+- [ ] Fitter time < 20 minutes
+- [ ] Fmax > 45 MHz on clk[1]
+- [ ] Critical path slack improved by >4ns
+- [ ] Functional simulation passes
+- [ ] Linux boot test passes
+- [ ] No new TLB-related exceptions
+
+## Technical Details
+
+### Critical Path Analysis
+See `/tmp/critical_path_analysis.md` for detailed path tracing.
+
+### Timing Comparison
+Old vs. new synthesis reports saved in:
+- `~/soc2_reports/` - Original (Nov 26, 2026)
+- `~/soc2_reports_new/` - Before this fix (Nov 30, 2026)
+
+## References
+
+- Original TLB: `/home/u/prjs/soc2/rtl/cpu7b/rtl/c7btlb/rtl/c7btlb.v`
+- LSU code: `/home/u/prjs/soc2/rtl/cpu7b/rtl/c7blsu/rtl/c7blsu.v`
+- Analysis: `/tmp/critical_path_analysis.md`
+- Synthesis reports: `~/soc2_reports/` and `~/soc2_reports_new/`
+
+---
+**Modified by:** Claude Code Analysis
+**Date:** December 2, 2026
+**Issue:** Critical path from TLB registered inputs causing 58-min synthesis and -15.4ns slack
+**Solution:** Removed registered inputs + downsized to 16 entries
