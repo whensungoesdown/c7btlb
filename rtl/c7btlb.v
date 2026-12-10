@@ -86,15 +86,16 @@ module c7btlb
    reg [19:0] tlb_ppn1     [31:0];
 
 
-   // REMOVED: Registered TLB search inputs (s_vppn_g, s_asid_g, s_odd_page_g, s_vld_g)
-   // These were causing the critical path from TLB to LSU LS3 stage
-   // Now using combinational inputs directly for better timing distribution
-
-   //reg s_vld_g;
-   //reg [18:0] s_vppn_g;
-   //reg s_odd_page_g;
-   //reg [9:0] s_asid_g;
-
+   // Search port is fully combinational at the input, with a single
+   // pipeline register inserted after the comparator array (match_q).
+   // The encoder + output mux + downstream loads run combinationally in
+   // the second cycle; the external 1-cycle search latency is preserved:
+   //
+   //   cycle N   : s_vld / s_vppn sampled by the comparator array
+   //   cycle N+1 : match_q valid, enc32 + mux drive s_found / s_pfn / ...
+   //
+   // This splits the previous single-cycle path (compare + encode + mux
+   // + downstream LSU load) into two shorter segments.
 
    integer j, k;
 
@@ -140,26 +141,24 @@ module c7btlb
    endgenerate
    //
 
-   // ---------- Reset, s_vld_g, Write, and Invalidation (merged) ----------
+   // ---------- Reset, Write, and Invalidation (merged) ----------
    always @(posedge clk or negedge resetn) begin
       if (!resetn) begin
-         // Reset: clear all valid bits and s_vld_g
+         // Reset: clear all valid bits
          for (j = 0; j < 32; j = j + 1) begin
-            //tlb_v0[j] <= 1'b0;
-            //tlb_v1[j] <= 1'b0;
-	    tlb_e[j] <= 1'b0;
+            tlb_e[j] <= 1'b0;
          end
-         //s_vld_g <= 1'b0;
       end else begin
-         // Update s_vld_g on every clock edge (from input s_vld)
-         //s_vld_g <= s_vld;
-
          // Invalidation (highest priority among write-like operations)
          // Supported operations (inv_op encoding):
          // 0: invalidate all entries (global)
-         // 1: invalidate by ASID
-         // 2: invalidate by VPN (ignores ASID)
-         // Others: reserved (no operation)
+         // 1: same as op 0
+         // 2: invalidate all G=1
+         // 3: invalidate all G=0
+         // 4: invalidate by ASID and G=0
+         // 5: invalidate by ASID, VPPN and G=0
+         // 6: invalidate by (G=1 or ASID) and VPPN
+         // others: no operation
          if (inv_en) begin
             case (inv_op)
                5'b00000: begin  // Global invalidate
@@ -167,7 +166,7 @@ module c7btlb
                      tlb_e[k] <= 1'b0;
                   end
                end
-               5'b00001: begin  // The same with op 0
+               5'b00001: begin  // The same as op 0
                   for (k = 0; k < 32; k = k + 1) begin
                      tlb_e[k] <= 1'b0;
                   end
@@ -193,14 +192,14 @@ module c7btlb
                      end
                   end
                end
-               5'b00101: begin  // Invalidate by ASID, VA and G=0
+               5'b00101: begin  // Invalidate by ASID, VPPN and G=0
                   for (k = 0; k < 32; k = k + 1) begin
                      if ((tlb_g[k] == 1'b0) && (tlb_asid[k][9:0] == inv_asid[9:0]) && (tlb_vppn[k][18:0] == inv_vppn[18:0])) begin
                         tlb_e[k] <= 1'b0;
                      end
                   end
                end
-               5'b00110: begin  // Invalidate by (ASID or G=1) and VA
+               5'b00110: begin  // Invalidate by (G=1 or ASID) and VPPN
                   for (k = 0; k < 32; k = k + 1) begin
                      if (((tlb_g[k] == 1'b1) || (tlb_asid[k][9:0] == inv_asid[9:0])) && (tlb_vppn[k][18:0] == inv_vppn[18:0])) begin
                         tlb_e[k] <= 1'b0;
@@ -230,88 +229,70 @@ module c7btlb
       end
    end
 
-   //always @(posedge clk) begin
-   //   if (s_vld) begin
-   //      s_vppn_g <= s_vppn;
-   //      s_odd_page_g <= s_odd_page;
-   //      s_asid_g <= s_asid;
-   //   end
-   //end
-	   
-   // ---------- Match signal generation (using registered signals) ----------
-   wire [31:0] match;   // match[i] = 1 if entry i matches the registered search request
+   // ---------- Match signal generation (first pipeline stage) ----------
+   // Pure combinational compare against the current entry state.
+   wire [31:0] match;
 
-   //genvar i;
    generate
       for (i = 0; i < 32; i = i + 1) begin : match_gen
-         // Changed from s_vppn_g/s_asid_g to s_vppn/s_asid (direct inputs)
          assign match[i] = (s_vppn == tlb_vppn[i]) &&
-                  ((s_asid == tlb_asid[i][9:0]) || tlb_g[i]) &&
-                  tlb_e[i];
+                           ((s_asid == tlb_asid[i][9:0]) || tlb_g[i]) &&
+                           tlb_e[i];
       end
-   endgenerate  
-  
+   endgenerate
 
-   // ---------- Priority encoder for match ----------
-   // enc32 finds the lowest index where match[i] is 1.
+   // ---------- Pipeline register after match ----------
+   // s_vld and s_odd_page are captured alongside match so that the second
+   // stage sees a consistent request (back-to-back searches on different
+   // pages do not race against each other).
+   reg [31:0] match_q;
+   reg        s_vld_q;
+   reg        s_odd_page_q;
+
+   always @(posedge clk or negedge resetn) begin
+      if (!resetn) begin
+         match_q      <= 32'b0;
+         s_vld_q      <= 1'b0;
+         s_odd_page_q <= 1'b0;
+      end else begin
+         match_q      <= match;
+         s_vld_q      <= s_vld;
+         s_odd_page_q <= s_odd_page;
+      end
+   end
+
+   // ---------- Priority encoder (second pipeline stage) ----------
+   // enc32 finds the lowest index where match_q[i] is 1.
    wire [4:0] match_index;
-   enc32 u_enc32 (.in(match), .out(match_index));
+   enc32 u_enc32 (.in(match_q), .out(match_index));
 
-   // match_found is true if any match bit is set
-   wire match_found = |match;
+   // match_found_q is true if any match bit was captured in the pipeline reg.
+   wire match_found_q = |match_q;
 
+   // ---------- Page selection (combinational, second stage) ----------
+   wire sel_v         = s_odd_page_q ? tlb_v1  [match_index] : tlb_v0  [match_index];
+   wire sel_d         = s_odd_page_q ? tlb_d1  [match_index] : tlb_d0  [match_index];
+   wire [1:0] sel_mat = s_odd_page_q ? tlb_mat1[match_index] : tlb_mat0[match_index];
+   wire [1:0] sel_plv = s_odd_page_q ? tlb_plv1[match_index] : tlb_plv0[match_index];
+   wire [19:0] sel_ppn= s_odd_page_q ? tlb_ppn1[match_index] : tlb_ppn0[match_index];
 
-   // Select page 0 or page 1 based on s_odd_page (direct input, not registered)
-   wire sel_v   = s_odd_page ? tlb_v1[match_index] : tlb_v0[match_index];
-   wire sel_d   = s_odd_page ? tlb_d1[match_index] : tlb_d0[match_index];
-   wire [1:0] sel_mat = s_odd_page ? tlb_mat1[match_index] : tlb_mat0[match_index];
-   wire [1:0] sel_plv = s_odd_page ? tlb_plv1[match_index] : tlb_plv0[match_index];
-   wire [19:0] sel_ppn= s_odd_page ? tlb_ppn1[match_index] : tlb_ppn0[match_index];
-
-   // Output assignments – use s_vld (direct input, not registered)
-   //assign s_found = match_found && s_vld;
-   //assign s_index = match_index;
-   //assign s_pfn   = sel_ppn;
-   //assign s_d     = sel_d;
-   //assign s_v     = sel_v;
-   //assign s_mat   = sel_mat;
-   //assign s_plv   = sel_plv;
-
-   dffrl_ns #(1) s_found_reg (
-      .din (match_found && s_vld),
-      .clk (clk),
-      .rst_l (resetn),
-      .q   (s_found));
-
-   dff_ns #(5) s_index_reg (
-      .din (match_index),
-      .clk (clk),
-      .q   (s_index));
-
-   dff_ns #(20) s_pfn_reg (
-      .din (sel_ppn),
-      .clk (clk),
-      .q   (s_pfn));
-
-   dff_ns #(1) s_d_reg (
-      .din (sel_d),
-      .clk (clk),
-      .q   (s_d));
-
-   dff_ns #(1) s_v_reg (
-      .din (sel_v),
-      .clk (clk),
-      .q   (s_v));
-
-   dff_ns #(2) s_mat_reg (
-      .din (sel_mat),
-      .clk (clk),
-      .q   (s_mat));
-
-   dff_ns #(2) s_plv_reg (
-      .din (sel_plv),
-      .clk (clk),
-      .q   (s_plv));
+   // ---------- Output assignments (combinational) ----------
+   // The final output registers from the previous revision are removed;
+   // instead, s_found/s_pfn/... are the direct outputs of the second
+   // pipeline stage. Externally the search latency remains 1 cycle:
+   //
+   //   t=0   s_vld / s_vppn sampled into match_q
+   //   t=1   s_found / s_pfn / ... valid on the combinational outputs
+   //
+   // Downstream registers (LSU / CSR) sample the outputs on the t=1 -> t=2
+   // rising edge, exactly as before.
+   assign s_found = match_found_q && s_vld_q;
+   assign s_index = match_index;
+   assign s_pfn   = sel_ppn;
+   assign s_d     = sel_d;
+   assign s_v     = sel_v;
+   assign s_mat   = sel_mat;
+   assign s_plv   = sel_plv;
 
 
    // ---------- Read port ----------
