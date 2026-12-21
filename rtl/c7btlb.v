@@ -86,16 +86,14 @@ module c7btlb
    reg [19:0] tlb_ppn1     [31:0];
 
 
-   // Search port is fully combinational at the input, with a single
-   // pipeline register inserted after the comparator array (match_q).
-   // The encoder + output mux + downstream loads run combinationally in
-   // the second cycle; the external 1-cycle search latency is preserved:
+   // Search port is combinational at the input; enc32 runs before the
+   // pipeline register so the registered state is the 5-bit match index
+   // plus match_found (match_q is not used).  The output mux + downstream
+   // loads run in the second cycle; the external 1-cycle search latency
+   // is preserved:
    //
-   //   cycle N   : s_vld / s_vppn sampled by the comparator array
-   //   cycle N+1 : match_q valid, enc32 + mux drive s_found / s_pfn / ...
-   //
-   // This splits the previous single-cycle path (compare + encode + mux
-   // + downstream LSU load) into two shorter segments.
+   //   cycle N   : s_vld / s_vppn sampled by the comparator array and enc32
+   //   cycle N+1 : match_index_q valid, mux drives s_found / s_pfn / ...
 
    integer j, k;
 
@@ -241,33 +239,40 @@ module c7btlb
       end
    endgenerate
 
-   // ---------- Pipeline register after match ----------
-   // s_vld and s_odd_page are captured alongside match so that the second
-   // stage sees a consistent request (back-to-back searches on different
-   // pages do not race against each other).
-   reg [31:0] match_q;
-   reg        s_vld_q;
-   reg        s_odd_page_q;
+   // ---------- Priority encoder (first pipeline stage) ----------
+   // enc32 runs on the combinational match vector.  Its 5-bit output is
+   // registered; the second stage drives the data mux directly from the
+   // registered index (no match_q, no one-hot select).
+   wire [4:0] match_index_comb;
+   enc32 u_enc32 (.in(match), .out(match_index_comb));
+
+   wire match_found_comb = |match;
+
+   // ---------- Pipeline register after enc32 ----------
+   // match_index_q / match_found_q capture the encoder result and hit flag;
+   // s_vld and s_odd_page are captured alongside so that the second stage
+   // sees a consistent request (back-to-back searches on different pages
+   // do not race against each other).
+   reg [4:0] match_index_q;
+   reg       match_found_q;
+   reg       s_vld_q;
+   reg       s_odd_page_q;
 
    always @(posedge clk or negedge resetn) begin
       if (!resetn) begin
-         match_q      <= 32'b0;
-         s_vld_q      <= 1'b0;
-         s_odd_page_q <= 1'b0;
+         match_index_q <= 5'b0;
+         match_found_q <= 1'b0;
+         s_vld_q       <= 1'b0;
+         s_odd_page_q  <= 1'b0;
       end else begin
-         match_q      <= match;
-         s_vld_q      <= s_vld;
-         s_odd_page_q <= s_odd_page;
+         match_index_q <= match_index_comb;
+         match_found_q <= match_found_comb;
+         s_vld_q       <= s_vld;
+         s_odd_page_q  <= s_odd_page;
       end
    end
 
-   // ---------- Priority encoder (second pipeline stage) ----------
-   // enc32 finds the lowest index where match_q[i] is 1.
-   wire [4:0] match_index;
-   enc32 u_enc32 (.in(match_q), .out(match_index));
-
-   // match_found_q is true if any match bit was captured in the pipeline reg.
-   wire match_found_q = |match_q;
+   wire [4:0] match_index = match_index_q;
 
    // ---------- Page selection (combinational, second stage) ----------
    wire sel_v         = s_odd_page_q ? tlb_v1  [match_index] : tlb_v0  [match_index];
@@ -281,7 +286,7 @@ module c7btlb
    // instead, s_found/s_pfn/... are the direct outputs of the second
    // pipeline stage. Externally the search latency remains 1 cycle:
    //
-   //   t=0   s_vld / s_vppn sampled into match_q
+   //   t=0   s_vld / s_vppn sampled into match_index_q
    //   t=1   s_found / s_pfn / ... valid on the combinational outputs
    //
    // Downstream registers (LSU / CSR) sample the outputs on the t=1 -> t=2
