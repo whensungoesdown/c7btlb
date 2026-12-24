@@ -558,3 +558,15 @@ the 50 MHz worst slack to −1.550 ns, after which the SRAM -> ALU path became
 the limit. The one-hot variant split the 32-bit priority mask into four
 8-bit `b & (~b + 1)` groups with a 32 -> 16 -> 4 -> 1 AND-OR merge; it was
 measured in scratch builds only and is not the current RTL.
+
+After the later EXU zero-latency restructuring and the BIU R-channel
+register slice, the 50 MHz SoC2 build with the portable EXU RTL (no
+duplicated BRU/ALU bypass copies, no `keep`) is 0.163 ns short: worst
+setup slack −0.163 ns, TNS −0.163 ns (one violating path), 27,250 LEs
+(94 %), 22,131 combinational functions (77 %), 13,790 registers.  The
+single failing path starts at the DTLB `match_index_q[1]` and runs
+through `s_v` -> `lsu_except_pme_ls2` -> `tlb_exc_ls2` -> `stb_push_ls2`
+-> `rd_data_m[0]` -> shared bypass mux -> BRU compare -> PIC/flush ->
+`lsu_vld_e_reg[0]`; the SRAM -> crossbar -> LSU -> bypass -> ALU/BRU
+paths are no longer in the failing set.  The earlier +0.895 ns build
+included the experimental BRU/ALU bypass copies and `(* keep *)`.
